@@ -71,16 +71,17 @@ async function sendBookingEmails(b, t, u) {
   const k = new Date(new Date(b.starts_at).getTime() + 7200000).toISOString();
   const when = k.slice(0, 10) + " at " + k.slice(11, 16) + " (Kigali time)";
   const att = (summary, desc) => [{ filename: "mindcare-session.ics", content: Buffer.from(makeIcs(b, summary, desc)).toString("base64") }];
+  const sess = b.price_label + (b.price_rwf ? " (" + b.price_rwf.toLocaleString("en-US") + " RWF)" : "");
   const note = "Open the attached calendar file to add the session to your calendar with reminders (1 day and 1 hour before).";
   await sendEmail([t.email], "MindCare: New booking",
-    "MindCare - New booking\n\nClient: " + u.display_name + " (" + u.contact + ")\nWhen: " + when + "\nSession: " + b.price_label + "\nPayment: " + (PAYLBL[b.payment] || "none (free first chat)") + "\n\n" + note,
-    att("MindCare session with " + u.display_name, "Session: " + b.price_label),
-    htmlEmail("New booking", [["Client", u.display_name + " (" + u.contact + ")"], ["When", when], ["Session", b.price_label], ["Payment", PAYLBL[b.payment] || "None (free first chat)"]], note));
+    "MindCare - New booking\n\nClient: " + u.display_name + " (" + u.contact + ")\nWhen: " + when + "\nSession: " + sess + "\nPayment: " + (PAYLBL[b.payment] || "none (free first chat)") + "\n\n" + note,
+    att("MindCare session with " + u.display_name, "Session: " + sess),
+    htmlEmail("New booking", [["Client", u.display_name + " (" + u.contact + ")"], ["When", when], ["Session", sess], ["Payment", PAYLBL[b.payment] || "None (free first chat)"]], note));
   if (String(u.contact).includes("@"))
     await sendEmail([u.contact], "MindCare: Booking confirmed",
-      "MindCare - Booking confirmed\n\nTherapist: " + t.name + "\nWhen: " + when + "\nSession: " + b.price_label + "\n\n" + note,
-      att("MindCare session with " + t.name, "Session: " + b.price_label),
-      htmlEmail("Booking confirmed", [["Therapist", t.name], ["When", when], ["Session", b.price_label]], note));
+      "MindCare - Booking confirmed\n\nTherapist: " + t.name + "\nWhen: " + when + "\nSession: " + sess + "\n\n" + note,
+      att("MindCare session with " + t.name, "Session: " + sess),
+      htmlEmail("Booking confirmed", [["Therapist", t.name], ["When", when], ["Session", sess]], note));
 }
 
 // ---------- matching ----------
@@ -168,7 +169,8 @@ app.get("/api/me", auth, wrap(async (req, res) => {
     `SELECT b.id,b.starts_at,b.kind,b.price_label,b.price_rwf,b.payment,t.name AS tname
      FROM bookings b JOIN therapists t ON t.id=b.therapist_id WHERE b.client_id=$1 AND b.status<>'cancelled' ORDER BY b.starts_at`, [u.id]);
   const x = i.rows[0];
-  res.json({ ...u, isClinical: clinicalList.includes(u.contact), bookings: b.rows,
+  const th = await therapistOf(u.id);
+  res.json({ ...u, asTherapist: th ? { id: th.id, name: th.name, role: th.role } : null, isClinical: clinicalList.includes(u.contact), bookings: b.rows,
     intake: x ? { ...x, therapist: x.tid ? { id: x.tid, name: x.tname, role: x.trole } : null } : null });
 }));
 
@@ -230,6 +232,95 @@ app.post("/api/bookings", auth, wrap(async (req, res) => {
   const u = (await db.query("SELECT display_name,contact FROM users WHERE id=$1", [req.user.id])).rows[0];
   sendBookingEmails(b, t, u);
   res.status(201).json({ ok: true, id: b.id });
+}));
+
+// ---------- group sessions and calendar ----------
+const GROUP_MAX = 5;
+async function therapistOf(userId) {
+  const r = await db.query("SELECT t.* FROM therapists t JOIN users u ON lower(t.email)=u.contact WHERE u.id=$1 AND t.active", [userId]);
+  return r.rows[0];
+}
+async function sendGroupEmails(g, u, payment) {
+  const k = new Date(new Date(g.starts_at).getTime() + 7200000).toISOString();
+  const when = k.slice(0, 10) + " at " + k.slice(11, 16) + " (Kigali time)";
+  const att = (summary) => [{ filename: "mindcare-group.ics", content: Buffer.from(makeIcs({ id: "g" + g.id, starts_at: g.starts_at }, summary, "Group session: " + g.title)).toString("base64") }];
+  const note = "Open the attached calendar file to add the session to your calendar with reminders (1 day and 1 hour before).";
+  await sendEmail([g.temail], "MindCare: New group member",
+    "MindCare - New group member\n\n" + u.display_name + " (" + u.contact + ") joined " + g.title + ".\nWhen: " + when + "\n\n" + note,
+    att("MindCare group: " + g.title),
+    htmlEmail("New group member", [["Group", g.title], ["Member", u.display_name + " (" + u.contact + ")"], ["When", when], ["Payment", PAYLBL[payment] || payment]], note));
+  if (String(u.contact).includes("@"))
+    await sendEmail([u.contact], "MindCare: Group session confirmed",
+      "MindCare - Group session confirmed\n\nGroup: " + g.title + "\nHosted by: " + g.tname + "\nWhen: " + when + "\nPrice: 15,000 RWF\n\n" + note,
+      att("MindCare group: " + g.title),
+      htmlEmail("Group session confirmed", [["Group", g.title], ["Hosted by", g.tname], ["When", when], ["Price", "15,000 RWF"]], note));
+}
+app.get("/api/groups", auth, wrap(async (req, res) => {
+  const me = await therapistOf(req.user.id);
+  const r = await db.query(
+    `SELECT g.id,g.title,g.starts_at,g.capacity,g.therapist_id,t.name AS tname,
+            (SELECT count(*) FROM group_members m WHERE m.group_id=g.id) AS taken,
+            EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=g.id AND m.client_id=$1) AS joined
+     FROM group_sessions g JOIN therapists t ON t.id=g.therapist_id WHERE g.starts_at>now() ORDER BY g.starts_at LIMIT 50`, [req.user.id]);
+  res.json(r.rows.map((g) => ({ id: g.id, title: g.title, starts_at: g.starts_at, capacity: g.capacity, tname: g.tname,
+    spots: g.capacity - Number(g.taken), joined: g.joined, mine: !!me && me.id === g.therapist_id })));
+}));
+app.post("/api/groups", auth, wrap(async (req, res) => {
+  const me = await therapistOf(req.user.id);
+  if (!me) return res.status(403).json({ error: "Only therapists can create group sessions." });
+  const title = String((req.body && req.body.title) || "").trim().slice(0, 120);
+  const d = new Date(req.body && req.body.startsAt), k = new Date(d.getTime() + 7200000), now = Date.now();
+  if (!title || isNaN(d) || d < now + 3600000 || d > now + 120 * 86400000 || k.getUTCHours() < 8 || k.getUTCHours() > 20 || k.getUTCMinutes() !== 0)
+    return res.status(400).json({ error: "Enter a title and a time between 08:00 and 20:00 on the hour, at least an hour from now." });
+  await db.query("INSERT INTO group_sessions (therapist_id,title,starts_at,capacity) VALUES ($1,$2,$3,$4)", [me.id, title, d, GROUP_MAX]);
+  res.status(201).json({ ok: true });
+}));
+app.post("/api/groups/:id/join", auth, wrap(async (req, res) => {
+  const payment = req.body && req.body.payment;
+  if (!PAY.includes(payment)) return res.status(400).json({ error: "Choose a way to pay." });
+  const g = (await db.query("SELECT g.*,t.name AS tname,t.email AS temail FROM group_sessions g JOIN therapists t ON t.id=g.therapist_id WHERE g.id=$1 AND g.starts_at>now()", [Number(req.params.id) || 0])).rows[0];
+  if (!g) return res.status(404).json({ error: "That group session is no longer available." });
+  const r = await db.query(
+    `INSERT INTO group_members (group_id,client_id,payment)
+     SELECT $1::int,$2::int,$3::text WHERE (SELECT count(*) FROM group_members WHERE group_id=$1::int) < $4::int
+     ON CONFLICT DO NOTHING RETURNING id`, [g.id, req.user.id, payment, g.capacity]);
+  if (!r.rows.length) return res.status(409).json({ error: "This group is full, or you have already joined." });
+  const u = (await db.query("SELECT display_name,contact FROM users WHERE id=$1", [req.user.id])).rows[0];
+  sendGroupEmails(g, u, payment);
+  res.status(201).json({ ok: true });
+}));
+
+app.get("/api/calendar", auth, wrap(async (req, res) => {
+  const uid = req.user.id, items = [], me = await therapistOf(uid);
+  const push = (rows, fn) => rows.forEach((r) => items.push(fn(r)));
+  push((await db.query("SELECT id,kind,title,starts_at,done FROM events WHERE user_id=$1 AND starts_at>now()-interval '120 days' AND starts_at<now()+interval '400 days'", [uid])).rows,
+    (e) => ({ id: e.id, type: e.kind, title: e.title, starts_at: e.starts_at, done: e.done, own: true }));
+  push((await db.query("SELECT b.id,b.starts_at,b.price_label,t.name AS tname FROM bookings b JOIN therapists t ON t.id=b.therapist_id WHERE b.client_id=$1 AND b.status<>'cancelled' AND b.starts_at>now()-interval '120 days'", [uid])).rows,
+    (b) => ({ id: "b" + b.id, type: "appointment", title: "Session with " + b.tname + " · " + b.price_label, starts_at: b.starts_at }));
+  push((await db.query("SELECT g.id,g.title,g.starts_at,t.name AS tname FROM group_members m JOIN group_sessions g ON g.id=m.group_id JOIN therapists t ON t.id=g.therapist_id WHERE m.client_id=$1 AND g.starts_at>now()-interval '120 days'", [uid])).rows,
+    (g) => ({ id: "g" + g.id, type: "group", title: g.title + " (group, " + g.tname + ")", starts_at: g.starts_at }));
+  if (me) {
+    push((await db.query("SELECT b.id,b.starts_at,b.price_label,u.display_name FROM bookings b JOIN users u ON u.id=b.client_id WHERE b.therapist_id=$1 AND b.status<>'cancelled' AND b.starts_at>now()-interval '120 days'", [me.id])).rows,
+      (b) => ({ id: "tb" + b.id, type: "appointment", title: "Session with " + b.display_name + " · " + b.price_label, starts_at: b.starts_at }));
+    push((await db.query("SELECT g.id,g.title,g.starts_at,(SELECT count(*) FROM group_members m WHERE m.group_id=g.id) AS n FROM group_sessions g WHERE g.therapist_id=$1 AND g.starts_at>now()-interval '120 days'", [me.id])).rows,
+      (g) => ({ id: "hg" + g.id, type: "group", title: g.title + " (hosting, " + g.n + " joined)", starts_at: g.starts_at }));
+  }
+  res.json(items);
+}));
+app.post("/api/events", auth, wrap(async (req, res) => {
+  const { kind, title, startsAt } = req.body, d = new Date(startsAt);
+  if (!["reading", "campaign", "checkin", "other"].includes(kind) || !String(title || "").trim() || isNaN(d) || Math.abs(d - Date.now()) > 800 * 86400000)
+    return res.status(400).json({ error: "Choose a type, a title and a date." });
+  await db.query("INSERT INTO events (user_id,kind,title,starts_at) VALUES ($1,$2,$3,$4)", [req.user.id, kind, String(title).trim().slice(0, 120), d]);
+  res.status(201).json({ ok: true });
+}));
+app.post("/api/events/:id", auth, wrap(async (req, res) => {
+  await db.query("UPDATE events SET done=$1 WHERE id=$2 AND user_id=$3", [!!(req.body && req.body.done), Number(req.params.id) || 0, req.user.id]);
+  res.json({ ok: true });
+}));
+app.delete("/api/events/:id", auth, wrap(async (req, res) => {
+  await db.query("DELETE FROM events WHERE id=$1 AND user_id=$2", [Number(req.params.id) || 0, req.user.id]);
+  res.json({ ok: true });
 }));
 
 // ---------- clinical team only ----------
@@ -314,6 +405,9 @@ async function initDb() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS proof_status TEXT NOT NULL DEFAULT 'none';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_price TEXT;
     UPDATE users SET approved_price = CASE category WHEN 'student' THEN 'student' WHEN 'mutuelle' THEN 'mutuelle_2_3' END WHERE proof_status='approved' AND approved_price IS NULL;
+    CREATE TABLE IF NOT EXISTS events (id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, title TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE TABLE IF NOT EXISTS group_sessions (id SERIAL PRIMARY KEY, therapist_id INT NOT NULL REFERENCES therapists(id), title TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, capacity INT NOT NULL DEFAULT 5, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE TABLE IF NOT EXISTS group_members (id SERIAL PRIMARY KEY, group_id INT NOT NULL REFERENCES group_sessions(id) ON DELETE CASCADE, client_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, payment TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (group_id, client_id));
   `);
 }
 initDb()
