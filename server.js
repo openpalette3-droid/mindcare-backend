@@ -44,9 +44,9 @@ async function sendEmail(to, subject, text, attachments, html) {
 }
 const escH = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 // Email look: "MindCare" as the title, with a subtitle such as "New booking"
-function htmlEmail(subtitle, rows, note, link) {
+function htmlEmail(subtitle, rows, note, link, label) {
   const tr = rows.map(([k, v]) => `<tr><td style="padding:8px 0;color:#6B8189;width:130px;vertical-align:top">${escH(k)}</td><td style="padding:8px 0;color:#3A5560"><b>${escH(v)}</b></td></tr>`).join("");
-  const btn = link ? `<p style="margin:18px 0 0"><a href="${escH(link)}" style="background:#3F7F7B;color:#ffffff;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:bold;display:inline-block">Open the clinical team page</a></p>` : "";
+  const btn = link ? `<p style="margin:18px 0 0"><a href="${escH(link)}" style="background:#3F7F7B;color:#ffffff;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:bold;display:inline-block">${escH(label || "Open the clinical team page")}</a></p>` : "";
   return `<div style="background:#f4f8f7;padding:24px;font-family:Arial,Helvetica,sans-serif"><div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #E1EBEA;border-radius:16px;overflow:hidden"><div style="padding:26px 28px 8px"><div style="font-family:Georgia,serif;font-size:32px;color:#2F6F6B;font-weight:bold">MindCare</div><div style="font-size:18px;color:#6B8189;margin-top:4px">${escH(subtitle)}</div></div><div style="padding:8px 28px 26px"><table style="width:100%;border-collapse:collapse;font-size:15px">${tr}</table>${btn}<p style="color:#6B8189;font-size:14px;line-height:1.5;margin:18px 0 0">${escH(note)}</p></div></div></div>`;
 }
 const PAYLBL = { momo: "MoMoPay", card: "Visa or Mastercard", cash: "Cash at a partner centre" };
@@ -323,6 +323,90 @@ app.delete("/api/events/:id", auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------- live first chat ----------
+const FREE_MESSAGES = 10;
+// A simple safety net: words that suggest a client may be in danger (English and Kinyarwanda). It is not a substitute for people.
+const RISK = /suicid|kill myself|end my life|want to die|don'?t want to live|hurt myself|kwiyahura|kwiyica|ndashaka gupfa/i;
+async function chatTherapistId(clientId) {
+  const r = await db.query("SELECT therapist_id FROM intakes WHERE user_id=$1 AND therapist_id IS NOT NULL ORDER BY created_at DESC LIMIT 1", [clientId]);
+  return r.rows[0] && r.rows[0].therapist_id;
+}
+const addMsg = (cid, tid, sender, body, seen) =>
+  db.query("INSERT INTO messages (client_id,therapist_id,sender,body,seen) VALUES ($1,$2,$3,$4,$5)", [cid, tid, sender, body, !!seen]);
+const hasPaid = async (cid) => (await db.query("SELECT 1 FROM bookings WHERE client_id=$1 AND kind='session' AND status<>'cancelled' LIMIT 1", [cid])).rows.length > 0;
+
+app.get("/api/chat", auth, wrap(async (req, res) => {
+  const tid = await chatTherapistId(req.user.id);
+  if (!tid) return res.status(400).json({ error: "You are not matched with a therapist yet." });
+  const t = (await db.query("SELECT name,role FROM therapists WHERE id=$1", [tid])).rows[0];
+  await db.query("UPDATE messages SET seen=TRUE WHERE client_id=$1 AND therapist_id=$2 AND sender='therapist' AND NOT seen", [req.user.id, tid]);
+  const m = await db.query("SELECT id,sender,body,created_at FROM messages WHERE client_id=$1 AND therapist_id=$2 ORDER BY id LIMIT 500", [req.user.id, tid]);
+  const sent = m.rows.filter((x) => x.sender === "client").length;
+  res.json({ therapist: t, messages: m.rows, left: (await hasPaid(req.user.id)) ? null : Math.max(0, FREE_MESSAGES - sent) });
+}));
+
+app.post("/api/chat", auth, wrap(async (req, res) => {
+  const body = String((req.body && req.body.body) || "").trim().slice(0, 2000);
+  if (!body) return res.status(400).json({ error: "Write a message first." });
+  const tid = await chatTherapistId(req.user.id);
+  if (!tid) return res.status(400).json({ error: "You are not matched with a therapist yet." });
+  const sent = Number((await db.query("SELECT count(*) AS n FROM messages WHERE client_id=$1 AND therapist_id=$2 AND sender='client'", [req.user.id, tid])).rows[0].n);
+  if (sent >= FREE_MESSAGES && !(await hasPaid(req.user.id)))
+    return res.status(402).json({ error: "Your free first chat is complete. Please book a session to keep talking with your therapist." });
+  const t = (await db.query("SELECT name,email FROM therapists WHERE id=$1", [tid])).rows[0];
+  const u = (await db.query("SELECT display_name FROM users WHERE id=$1", [req.user.id])).rows[0];
+  const unseenBefore = (await db.query("SELECT 1 FROM messages WHERE client_id=$1 AND therapist_id=$2 AND sender='client' AND NOT seen LIMIT 1", [req.user.id, tid])).rows.length;
+  await addMsg(req.user.id, tid, "client", body, false);
+  if (sent === 0) await addMsg(req.user.id, tid, "system", "Thank you for reaching out. " + t.name + " will reply as soon as possible, usually within a day. This chat is not for emergencies.", true);
+  if (RISK.test(body)) {
+    const alerted = !!(process.env.ALERT_EMAILS && process.env.RESEND_API_KEY);
+    await addMsg(req.user.id, tid, "system", "We are here with you. If you are in danger or thinking of ending your life, please call the MindCare toll-free line now or go to your nearest health centre or hospital, and tell someone you trust." + (alerted ? " We have also alerted our clinical team." : ""), true);
+    alertClinicalTeam();
+  }
+  if (!unseenBefore)
+    sendEmail([t.email], "MindCare: New message", "MindCare - New message\n\n" + u.display_name + " sent you a message. Open your inbox: " + (process.env.FRONTEND_URL || "") + "/therapist.html",
+      undefined, htmlEmail("New message", [["From", u.display_name]], "Open your inbox to read and reply. For privacy, the message itself is not in this email.", (process.env.FRONTEND_URL || "") + "/therapist.html", "Open your inbox"));
+  res.status(201).json({ ok: true });
+}));
+
+async function therapistClient(req, res) {
+  const me = await therapistOf(req.user.id);
+  if (!me) { res.status(403).json({ error: "Therapists only." }); return null; }
+  const cid = Number(req.params.id) || 0;
+  if ((await chatTherapistId(cid)) !== me.id) { res.status(403).json({ error: "This client is not matched with you." }); return null; }
+  return { me, cid };
+}
+app.get("/api/therapist/clients", auth, wrap(async (req, res) => {
+  const me = await therapistOf(req.user.id);
+  if (!me) return res.status(403).json({ error: "Therapists only." });
+  const r = await db.query(
+    `SELECT i.user_id,u.display_name,i.urgent,
+       (SELECT body FROM messages m WHERE m.client_id=i.user_id AND m.therapist_id=$1 AND m.sender<>'system' ORDER BY id DESC LIMIT 1) AS last_body,
+       (SELECT count(*) FROM messages m WHERE m.client_id=i.user_id AND m.therapist_id=$1 AND m.sender='client' AND NOT m.seen) AS unread
+     FROM intakes i JOIN users u ON u.id=i.user_id
+     WHERE i.therapist_id=$1 AND i.id IN (SELECT DISTINCT ON (user_id) id FROM intakes ORDER BY user_id, created_at DESC)
+     ORDER BY unread DESC, i.created_at DESC`, [me.id]);
+  res.json(r.rows);
+}));
+app.get("/api/therapist/chat/:id", auth, wrap(async (req, res) => {
+  const c = await therapistClient(req, res); if (!c) return;
+  await db.query("UPDATE messages SET seen=TRUE WHERE client_id=$1 AND therapist_id=$2 AND sender='client' AND NOT seen", [c.cid, c.me.id]);
+  const m = await db.query("SELECT id,sender,body,created_at FROM messages WHERE client_id=$1 AND therapist_id=$2 ORDER BY id LIMIT 500", [c.cid, c.me.id]);
+  res.json({ messages: m.rows });
+}));
+app.post("/api/therapist/chat/:id", auth, wrap(async (req, res) => {
+  const c = await therapistClient(req, res); if (!c) return;
+  const body = String((req.body && req.body.body) || "").trim().slice(0, 2000);
+  if (!body) return res.status(400).json({ error: "Write a message first." });
+  const unseenBefore = (await db.query("SELECT 1 FROM messages WHERE client_id=$1 AND therapist_id=$2 AND sender='therapist' AND NOT seen LIMIT 1", [c.cid, c.me.id])).rows.length;
+  await addMsg(c.cid, c.me.id, "therapist", body, false);
+  const u = (await db.query("SELECT contact FROM users WHERE id=$1", [c.cid])).rows[0];
+  if (!unseenBefore && String(u.contact).includes("@"))
+    sendEmail([u.contact], "MindCare: New message", "MindCare - New message\n\n" + c.me.name + " replied to you. Open your chat: " + (process.env.FRONTEND_URL || "") + "/chat.html",
+      undefined, htmlEmail("New message", [["From", c.me.name]], "Open your chat to read the reply. For privacy, the message itself is not in this email.", (process.env.FRONTEND_URL || "") + "/chat.html", "Open your chat"));
+  res.status(201).json({ ok: true });
+}));
+
 // ---------- clinical team only ----------
 app.get("/api/clinical/intakes", auth, clinicOnly, wrap(async (req, res) => {
   const r = await db.query(
@@ -405,6 +489,8 @@ async function initDb() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS proof_status TEXT NOT NULL DEFAULT 'none';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_price TEXT;
     UPDATE users SET approved_price = CASE category WHEN 'student' THEN 'student' WHEN 'mutuelle' THEN 'mutuelle_2_3' END WHERE proof_status='approved' AND approved_price IS NULL;
+    CREATE TABLE IF NOT EXISTS messages (id SERIAL PRIMARY KEY, client_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, therapist_id INT NOT NULL REFERENCES therapists(id), sender TEXT NOT NULL CHECK (sender IN ('client','therapist','system')), body TEXT NOT NULL, seen BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE INDEX IF NOT EXISTS messages_thread ON messages (client_id, therapist_id, id);
     CREATE TABLE IF NOT EXISTS events (id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, title TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS group_sessions (id SERIAL PRIMARY KEY, therapist_id INT NOT NULL REFERENCES therapists(id), title TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, capacity INT NOT NULL DEFAULT 5, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS group_members (id SERIAL PRIMARY KEY, group_id INT NOT NULL REFERENCES group_sessions(id) ON DELETE CASCADE, client_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, payment TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (group_id, client_id));
