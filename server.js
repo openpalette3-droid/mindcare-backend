@@ -1,6 +1,7 @@
 require("dotenv").config();
 const express = require("express"), cors = require("cors"), bcrypt = require("bcrypt"), jwt = require("jsonwebtoken");
 const { Pool } = require("pg");
+const crypto = require("crypto");
 const db = new Pool({ connectionString: process.env.DATABASE_URL });
 const app = express();
 app.use(cors({ origin: process.env.FRONTEND_URL }));
@@ -453,6 +454,74 @@ app.post("/api/clinical/proof/:uid", auth, clinicOnly, wrap(async (req, res) => 
   res.json({ ok: true });
 }));
 
+// ---------- password reset ----------
+const sha = (t) => crypto.createHash("sha256").update(t).digest("hex");
+async function makeResetLink(userId) {
+  await db.query("UPDATE password_resets SET used=TRUE WHERE user_id=$1 AND NOT used", [userId]);
+  const t = crypto.randomBytes(32).toString("hex");
+  await db.query("INSERT INTO password_resets (user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 hour')", [userId, sha(t)]);
+  return (process.env.FRONTEND_URL || "") + "/reset.html?token=" + t;
+}
+app.post("/api/forgot", wrap(async (req, res) => {
+  const contact = String((req.body && req.body.contact) || "").trim().toLowerCase();
+  const u = (await db.query("SELECT id,contact FROM users WHERE contact=$1", [contact])).rows[0];
+  if (u && u.contact.includes("@")) {
+    const recent = (await db.query("SELECT 1 FROM password_resets WHERE user_id=$1 AND created_at>now()-interval '1 minute'", [u.id])).rows.length;
+    if (!recent) {
+      const link = await makeResetLink(u.id);
+      sendEmail([u.contact], "MindCare: Reset your password", "MindCare - Reset your password\n\nUse this link within one hour to choose a new password:\n" + link + "\n\nIf you did not ask for this, you can ignore this email.",
+        undefined, htmlEmail("Reset your password", [["Account", u.contact]], "This link works once, for one hour. If you did not ask for it, you can ignore this email.", link, "Choose a new password"));
+    }
+  }
+  // The answer is always the same, so nobody can use this form to find out who has an account.
+  res.json({ ok: true, message: "If that account exists and has an email address, we have sent a link. It works for one hour. Please also check your spam folder." });
+}));
+app.post("/api/reset", wrap(async (req, res) => {
+  const { token, password } = req.body || {};
+  if (!token || String(password || "").length < 8) return res.status(400).json({ error: "Use a password of 8 or more characters." });
+  const r = (await db.query("SELECT id,user_id FROM password_resets WHERE token_hash=$1 AND NOT used AND expires_at>now()", [sha(String(token))])).rows[0];
+  if (!r) return res.status(400).json({ error: "This link has expired or was already used. Please ask for a new one." });
+  await db.query("UPDATE users SET password_hash=$1 WHERE id=$2", [await bcrypt.hash(password, 12), r.user_id]);
+  await db.query("UPDATE password_resets SET used=TRUE WHERE user_id=$1", [r.user_id]);
+  res.json({ ok: true });
+}));
+// The clinical team can make a one-time link for someone without email (to send by phone, WhatsApp or in person)
+app.post("/api/clinical/reset-link", auth, clinicOnly, wrap(async (req, res) => {
+  const contact = String((req.body && req.body.contact) || "").trim().toLowerCase();
+  const u = (await db.query("SELECT id,display_name FROM users WHERE contact=$1", [contact])).rows[0];
+  if (!u) return res.status(404).json({ error: "No account with that email or phone number." });
+  res.json({ link: await makeResetLink(u.id), name: u.display_name });
+}));
+
+// ---------- clinical overview: bookings and chats ----------
+app.get("/api/clinical/bookings", auth, clinicOnly, wrap(async (req, res) => {
+  const b = await db.query(
+    `SELECT b.id,b.starts_at,b.kind,b.price_label,b.price_rwf,b.payment,b.status,u.display_name AS client,u.contact,t.name AS tname
+     FROM bookings b JOIN users u ON u.id=b.client_id JOIN therapists t ON t.id=b.therapist_id
+     WHERE b.status<>'cancelled' ORDER BY b.starts_at DESC LIMIT 200`);
+  const g = await db.query(
+    `SELECT g.id,g.title,g.starts_at,t.name AS tname,(SELECT count(*) FROM group_members m WHERE m.group_id=g.id) AS n
+     FROM group_sessions g JOIN therapists t ON t.id=g.therapist_id WHERE g.starts_at>now()-interval '30 days' ORDER BY g.starts_at DESC LIMIT 50`);
+  res.json({ bookings: b.rows, groups: g.rows });
+}));
+app.post("/api/clinical/bookings/:id", auth, clinicOnly, wrap(async (req, res) => {
+  const status = req.body && req.body.status;
+  if (!["confirmed", "completed", "no_show", "cancelled"].includes(status)) return res.status(400).json({ error: "Bad status." });
+  await db.query("UPDATE bookings SET status=$1 WHERE id=$2", [status, Number(req.params.id) || 0]);
+  res.json({ ok: true });
+}));
+// Chats are private, so this shows only who is talking to whom and who is waiting for a reply, never the messages.
+app.get("/api/clinical/chats", auth, clinicOnly, wrap(async (req, res) => {
+  const r = await db.query(
+    `SELECT u.display_name AS client,t.name AS tname,count(*) AS total,
+            max(m.created_at) AS last_at,
+            max(m.created_at) FILTER (WHERE m.sender='client') AS last_client,
+            max(m.created_at) FILTER (WHERE m.sender='therapist') AS last_therapist
+     FROM messages m JOIN users u ON u.id=m.client_id JOIN therapists t ON t.id=m.therapist_id
+     GROUP BY m.client_id,m.therapist_id,u.display_name,t.name ORDER BY max(m.created_at) DESC LIMIT 200`);
+  res.json(r.rows);
+}));
+
 app.use((err, req, res, next) => {
   if (err && err.type === "entity.too.large") return res.status(413).json({ error: "That file is too large. Please use a smaller photo or PDF." });
   console.error(err);
@@ -491,6 +560,7 @@ async function initDb() {
     UPDATE users SET approved_price = CASE category WHEN 'student' THEN 'student' WHEN 'mutuelle' THEN 'mutuelle_2_3' END WHERE proof_status='approved' AND approved_price IS NULL;
     CREATE TABLE IF NOT EXISTS messages (id SERIAL PRIMARY KEY, client_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, therapist_id INT NOT NULL REFERENCES therapists(id), sender TEXT NOT NULL CHECK (sender IN ('client','therapist','system')), body TEXT NOT NULL, seen BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
     CREATE INDEX IF NOT EXISTS messages_thread ON messages (client_id, therapist_id, id);
+    CREATE TABLE IF NOT EXISTS password_resets (id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, used BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS events (id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, title TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS group_sessions (id SERIAL PRIMARY KEY, therapist_id INT NOT NULL REFERENCES therapists(id), title TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, capacity INT NOT NULL DEFAULT 5, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS group_members (id SERIAL PRIMARY KEY, group_id INT NOT NULL REFERENCES group_sessions(id) ON DELETE CASCADE, client_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE, payment TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (group_id, client_id));
