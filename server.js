@@ -40,7 +40,7 @@ async function sendEmail(to, subject, text, attachments, html) {
       headers: { Authorization: "Bearer " + process.env.RESEND_API_KEY, "Content-Type": "application/json" },
       body: JSON.stringify({ from: process.env.ALERT_FROM || "MindCare <onboarding@resend.dev>", to, subject, text, attachments, html }),
     });
-    if (!r.ok) console.error("Email failed:", r.status, await r.text());
+    if (!r.ok) console.error("Email failed:", r.status, await r.text()); else console.log("Email sent:", subject);
   } catch (e) { console.error("Email failed:", e.message); }
 }
 const escH = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -454,6 +454,23 @@ app.post("/api/clinical/proof/:uid", auth, clinicOnly, wrap(async (req, res) => 
   res.json({ ok: true });
 }));
 
+// Staff sign-up: only emails the clinical team has added (therapists) or the owner has listed (clinical team) can create a staff account
+app.post("/api/signup/staff", wrap(async (req, res) => {
+  const { name, contact, password } = req.body || {};
+  const c = String(contact || "").trim().toLowerCase();
+  if (!name || !c || String(password || "").length < 8) return res.status(400).json({ error: "Enter your name, your email and a password of 8 or more characters." });
+  const isTherapist = (await db.query("SELECT 1 FROM therapists WHERE email=$1", [c])).rows.length > 0;
+  if (!isTherapist && !clinicalList.includes(c))
+    return res.status(403).json({ error: "This email has not been added by the clinical team yet. Please ask the clinical lead to add you first." });
+  try {
+    const r = await db.query("INSERT INTO users (display_name,contact,password_hash,category,language) VALUES ($1,$2,$3,'other','en') RETURNING id", [String(name).trim().slice(0, 80), c, await bcrypt.hash(password, 12)]);
+    res.status(201).json({ token: sign(r.rows[0]) });
+  } catch (e) {
+    if (e.code === "23505") return res.status(409).json({ error: "That email already has an account. Use Log in, or Forgot your password." });
+    throw e;
+  }
+}));
+
 // ---------- password reset ----------
 const sha = (t) => crypto.createHash("sha256").update(t).digest("hex");
 async function makeResetLink(userId) {
@@ -465,6 +482,7 @@ async function makeResetLink(userId) {
 app.post("/api/forgot", wrap(async (req, res) => {
   const contact = String((req.body && req.body.contact) || "").trim().toLowerCase();
   const u = (await db.query("SELECT id,contact FROM users WHERE contact=$1", [contact])).rows[0];
+  console.log("Password reset requested. Account with an email found:", !!(u && u.contact.includes("@")));
   if (u && u.contact.includes("@")) {
     const recent = (await db.query("SELECT 1 FROM password_resets WHERE user_id=$1 AND created_at>now()-interval '1 minute'", [u.id])).rows.length;
     if (!recent) {
