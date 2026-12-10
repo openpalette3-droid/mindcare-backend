@@ -425,7 +425,7 @@ app.post("/api/clinical/intakes/:id", auth, clinicOnly, wrap(async (req, res) =>
   res.json({ ok: true });
 }));
 app.get("/api/clinical/therapists", auth, clinicOnly, wrap(async (req, res) => {
-  res.json((await db.query("SELECT * FROM therapists ORDER BY id")).rows);
+  res.json((await db.query("SELECT t.*, EXISTS(SELECT 1 FROM users u WHERE u.contact=lower(t.email)) AS has_account FROM therapists t ORDER BY t.id")).rows);
 }));
 app.post("/api/clinical/therapists", auth, clinicOnly, wrap(async (req, res) => {
   const { name, email, role, gender, languages, specialties } = req.body;
@@ -509,6 +509,14 @@ app.post("/api/clinical/reset-link", auth, clinicOnly, wrap(async (req, res) => 
   const u = (await db.query("SELECT id,display_name FROM users WHERE contact=$1", [contact])).rows[0];
   if (!u) return res.status(404).json({ error: "No account with that email or phone number." });
   res.json({ link: await makeResetLink(u.id), name: u.display_name });
+}));
+
+// Find an account by part of the name or email (for the clinical team, to help someone who forgot which email they used)
+app.get("/api/clinical/users", auth, clinicOnly, wrap(async (req, res) => {
+  const q = String(req.query.q || "").trim().replace(/[%_\\]/g, "");
+  if (q.length < 2) return res.json([]);
+  const r = await db.query("SELECT display_name,contact,category FROM users WHERE display_name ILIKE $1 OR contact ILIKE $1 ORDER BY created_at DESC LIMIT 20", ["%" + q + "%"]);
+  res.json(r.rows);
 }));
 
 // ---------- clinical overview: bookings and chats ----------
